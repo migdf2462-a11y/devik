@@ -1,0 +1,49 @@
+name: Build Maya AI for Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Package MayaAI.exe
+        run: >-
+          pyinstaller --noconfirm --clean --onefile --windowed
+          --name MayaAI
+          --collect-all customtkinter
+          --collect-all google.genai
+          --collect-all edge_tts
+          --collect-all playsound3
+          --collect-all speech_recognition
+          --collect-all screen_brightness_control
+          --collect-all pycaw
+          --collect-all comtypes
+          maya_ai.py
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: MayaAI-windows
+          path: dist/MayaAI.exe
+          if-no-files-found: error
+          retention-days: 14
