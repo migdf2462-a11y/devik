@@ -20,15 +20,19 @@ Edge TTS also require internet access. Speech input supports Hindi and English;
 the selected language controls both recognition and speech output. Continuous
 microphone listening is opt-in and stops with the on-screen button.
 
-Voice and typed commands include `open notepad`, `open Chrome`, `open browser`,
-`open Settings`, `open Downloads`, `set volume to 40`, `mute`,
+You can ask Maya naturally to perform supported actions; Gemini function calling
+chooses from the local action catalogue, and the app validates every argument
+before using fixed OS helpers. For example, “open Chrome and search for today's
+weather” can open the installed app and run a web search. Voice and typed
+examples include `open notepad`, `open Chrome`, `open browser`, `open Settings`,
+`open Downloads`, `set volume to 40`, `mute`,
 `set brightness to 60`, `search web for ...`, `open file`, `rename file`,
 `move file`, `create folder`, `delete file`, and `lock computer`. Hindi examples
 include `नोटपैड खोलो`, `क्रोम खोलो`, `डाउनलोड खोलो`, `आवाज़ बढ़ाओ`, and
 `वेब पर खोजो ...`. Installed applications can be opened by exact Windows Start
-Menu shortcut name. Maya does not execute
-AI-generated commands or arbitrary shell input. File actions use native pickers;
-deleting a file always requires confirmation.
+Menu shortcut name. Maya does not execute AI-generated commands or arbitrary
+shell input. File actions use native pickers; deleting a file always requires
+confirmation.
 
 ## Build the Windows executable
 

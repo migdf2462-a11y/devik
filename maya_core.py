@@ -223,7 +223,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict[str, str]:
 
 def launch_app(name: str) -> None:
     """Launch a built-in app or an exact Windows Start Menu shortcut match."""
-    app = name.strip().casefold()
+    app_name = APP_ALIASES.get(name.strip().casefold(), name.strip())
+    app = app_name.casefold()
     if app == "browser":
         open_browser()
         return
@@ -236,9 +237,9 @@ def launch_app(name: str) -> None:
     if command is not None:
         subprocess.Popen(command, shell=False)
         return
-    shortcut = _find_start_menu_shortcut(name)
+    shortcut = _find_start_menu_shortcut(app_name)
     if shortcut is None:
-        raise ValueError(f"No installed Start Menu app named {name!r} was found.")
+        raise ValueError(f"No installed Start Menu app named {app_name!r} was found.")
     os.startfile(shortcut)  # type: ignore[attr-defined]
 
 

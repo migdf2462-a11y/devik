@@ -40,6 +40,130 @@ VOICE_BY_LANGUAGE = {
     "हिन्दी": ("hi-IN", "hi-IN-SwaraNeural"),
 }
 
+TOOL_DECLARATIONS = [
+    {
+        "name": "launch_app",
+        "description": (
+            "Open an installed Windows app by its Start Menu name. Never pass a "
+            "command line, path, or arguments."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"app_name": {"type": "STRING"}},
+            "required": ["app_name"],
+        },
+    },
+    {
+        "name": "search_web",
+        "description": "Search Google for the user's query in the default browser.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"query": {"type": "STRING"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "set_volume",
+        "description": "Set Windows master volume to an exact percentage.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "level": {"type": "INTEGER", "minimum": 0, "maximum": 100}
+            },
+            "required": ["level"],
+        },
+    },
+    {
+        "name": "adjust_volume",
+        "description": "Increase or decrease Windows volume by 10 percentage points.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "direction": {"type": "STRING", "enum": ["up", "down"]}
+            },
+            "required": ["direction"],
+        },
+    },
+    {
+        "name": "mute_audio",
+        "description": "Mute or unmute Windows master audio.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"muted": {"type": "BOOLEAN"}},
+            "required": ["muted"],
+        },
+    },
+    {
+        "name": "set_brightness",
+        "description": "Set display brightness to an exact percentage.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "level": {"type": "INTEGER", "minimum": 0, "maximum": 100}
+            },
+            "required": ["level"],
+        },
+    },
+    {
+        "name": "adjust_brightness",
+        "description": "Increase or decrease display brightness by 10 points.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "direction": {"type": "STRING", "enum": ["up", "down"]}
+            },
+            "required": ["direction"],
+        },
+    },
+    {
+        "name": "open_folder",
+        "description": "Open a standard user folder in File Explorer.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "folder": {
+                    "type": "STRING",
+                    "enum": ["downloads", "documents", "desktop"],
+                }
+            },
+            "required": ["folder"],
+        },
+    },
+    {
+        "name": "open_file",
+        "description": "Show a file picker so the user can choose a file to open.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "delete_file",
+        "description": (
+            "Show a file picker and ask the user to confirm before permanently "
+            "deleting the selected regular file."
+        ),
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "rename_file",
+        "description": "Let the user choose a file and enter its new name.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "move_file",
+        "description": "Let the user choose a file and a destination folder.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "create_folder",
+        "description": "Let the user select a parent folder and enter a new folder name.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "lock_computer",
+        "description": "Lock the Windows computer immediately when explicitly asked.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+]
+
 
 class MayaAI(ctk.CTk):
     def __init__(self) -> None:
@@ -265,40 +389,231 @@ class MayaAI(ctk.CTk):
         self.status.set("Thinking…")
         threading.Thread(
             target=self._generate_reply,
-            args=(self.conversation[-24:].copy(), prompt),
+            args=(self.conversation[-24:].copy(),),
             daemon=True,
         ).start()
 
-    def _generate_reply(
-        self, history: list[dict[str, object]], prompt: str
-    ) -> None:
+    def _generate_reply(self, history: list[dict[str, object]]) -> None:
         try:
-            response = self.client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "text": (
-                                    "You are Maya, a helpful desktop assistant. "
-                                    "Reply naturally in the user's language. Never "
-                                    "claim to have performed a computer action; "
-                                    "Maya only performs actions through its visible, "
-                                    "user-operated controls."
-                                )
-                            }
+            contents: list[object] = list(history)
+            for _ in range(5):
+                response = self.client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=contents,
+                    config={
+                        "system_instruction": (
+                            "You are Maya, a helpful Windows desktop assistant. "
+                            "Reply naturally in the user's language. Use the "
+                            "available functions whenever the user asks you to do "
+                            "a supported PC action. Never claim an action happened "
+                            "unless its function result confirms it. File pickers "
+                            "and native confirmation dialogs are controlled by "
+                            "the user. Never invent file paths or run shell "
+                            "commands, scripts, or arbitrary programs."
+                        ),
+                        "tools": [
+                            {"function_declarations": TOOL_DECLARATIONS}
                         ],
                     },
-                    *history,
-                ],
-            )
-            text = response.text
-            if not text:
-                raise RuntimeError("Gemini returned an empty response.")
-            self._safe_after(self._reply_ready, text)
+                )
+                calls = response.function_calls or []
+                if not calls:
+                    text = response.text
+                    if not text:
+                        raise RuntimeError("Gemini returned an empty response.")
+                    self._safe_after(self._reply_ready, text)
+                    return
+                if len(calls) > 5:
+                    raise RuntimeError("Gemini requested too many actions at once.")
+                candidates = response.candidates or []
+                if not candidates or candidates[0].content is None:
+                    raise RuntimeError("Gemini returned an invalid function request.")
+                contents.append(candidates[0].content)
+                tool_responses = []
+                for call in calls:
+                    result = self._invoke_ai_tool(call.name, dict(call.args or {}))
+                    tool_responses.append(
+                        {
+                            "function_response": {
+                                "name": call.name,
+                                "response": result,
+                            }
+                        }
+                    )
+                contents.append({"role": "user", "parts": tool_responses})
+            raise RuntimeError("Maya reached the maximum action limit for this turn.")
         except Exception as exc:
             self._safe_after(self._reply_failed, str(exc))
+
+    def _invoke_ai_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+        completed = threading.Event()
+        outcome: dict[str, object] = {}
+        if not self._safe_after(
+            self._dispatch_ai_tool, name, arguments, outcome, completed
+        ):
+            raise RuntimeError("Maya's window closed before the action could run.")
+        if not completed.wait(timeout=300):
+            raise TimeoutError("The PC action did not finish in time.")
+        response = outcome.get("response")
+        if not isinstance(response, dict):
+            raise RuntimeError("Maya could not read the PC action result.")
+        return response
+
+    @staticmethod
+    def _tool_string(arguments: dict[str, object], key: str) -> str:
+        value = arguments.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Gemini supplied an invalid {key}.")
+        return value.strip()
+
+    @staticmethod
+    def _tool_level(arguments: dict[str, object]) -> int:
+        value = arguments.get("level")
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
+            raise ValueError("Gemini supplied an invalid level from 0 to 100.")
+        return value
+
+    def _dispatch_ai_tool(
+        self,
+        name: str,
+        arguments: dict[str, object],
+        outcome: dict[str, object],
+        completed: threading.Event,
+    ) -> None:
+        try:
+            self.status.set(f"Working: {name.replace('_', ' ')}")
+            message = self._perform_ai_tool(name, arguments)
+            cancelled = message.startswith(
+                ("The user cancelled", "The user declined")
+            )
+            outcome["response"] = {
+                "ok": not cancelled,
+                "message": message,
+            }
+            self._message("Maya", message)
+        except (OSError, ValueError, TypeError, TclError) as exc:
+            outcome["response"] = {"ok": False, "error": str(exc)}
+            self._message("Maya", f"Could not complete that action: {exc}")
+        finally:
+            completed.set()
+
+    def _perform_ai_tool(self, name: str, arguments: dict[str, object]) -> str:
+        if name == "launch_app":
+            app_name = self._tool_string(arguments, "app_name")
+            if len(app_name) > 64:
+                raise ValueError("App names must be 64 characters or fewer.")
+            launch_app(app_name)
+            return f"Opened {app_name}."
+        if name == "search_web":
+            query = self._tool_string(arguments, "query")
+            if len(query) > 500:
+                raise ValueError("Search queries must be 500 characters or fewer.")
+            search_web(query)
+            return f"Searched the web for {query}."
+        if name == "set_volume":
+            level = self._tool_level(arguments)
+            set_volume(level)
+            return f"Volume set to {level} percent."
+        if name in {"adjust_volume", "adjust_brightness"}:
+            direction = self._tool_string(arguments, "direction")
+            if direction not in {"up", "down"}:
+                raise ValueError("Direction must be up or down.")
+            delta = 10 if direction == "up" else -10
+            if name == "adjust_volume":
+                adjust_volume(delta)
+                return f"Volume adjusted {direction}."
+            adjust_brightness(delta)
+            return f"Brightness adjusted {direction}."
+        if name == "mute_audio":
+            muted = arguments.get("muted")
+            if not isinstance(muted, bool):
+                raise ValueError("Gemini supplied an invalid mute setting.")
+            set_muted(muted)
+            return "Audio muted." if muted else "Audio unmuted."
+        if name == "set_brightness":
+            level = self._tool_level(arguments)
+            set_brightness(level)
+            return f"Brightness set to {level} percent."
+        if name == "open_folder":
+            folder = self._tool_string(arguments, "folder").casefold()
+            path = get_known_folder(folder)
+            open_folder(path)
+            return f"Opened {folder}."
+        if name == "open_file":
+            with self._pause_microphone_for_dialog():
+                selected = filedialog.askopenfilename(
+                    parent=self, title="Choose a file to open"
+                )
+                if not selected:
+                    return "The user cancelled opening a file."
+                open_file(Path(selected))
+            return "Opened the file selected by the user."
+        if name == "delete_file":
+            with self._pause_microphone_for_dialog():
+                selected = filedialog.askopenfilename(
+                    parent=self, title="Choose one file to delete"
+                )
+                if not selected:
+                    return "The user cancelled file deletion."
+                path = Path(selected)
+                if not messagebox.askyesno(
+                    "Delete file?",
+                    f"Permanently delete this file?\n\n{path}",
+                    parent=self,
+                ):
+                    return "The user declined to delete the selected file."
+                delete_file(path)
+            return "Deleted the file selected and confirmed by the user."
+        if name == "rename_file":
+            with self._pause_microphone_for_dialog():
+                selected = filedialog.askopenfilename(
+                    parent=self, title="Choose a file to rename"
+                )
+                if not selected:
+                    return "The user cancelled renaming a file."
+                path = Path(selected)
+                new_name = simpledialog.askstring(
+                    "Rename file",
+                    "New file name:",
+                    initialvalue=path.name,
+                    parent=self,
+                )
+                if not new_name:
+                    return "The user cancelled renaming the file."
+                rename_file(path, new_name)
+            return "Renamed the file to the name selected by the user."
+        if name == "move_file":
+            with self._pause_microphone_for_dialog():
+                selected = filedialog.askopenfilename(
+                    parent=self, title="Choose a file to move"
+                )
+                if not selected:
+                    return "The user cancelled moving a file."
+                destination = filedialog.askdirectory(
+                    parent=self, title="Choose the destination folder"
+                )
+                if not destination:
+                    return "The user cancelled moving the file."
+                move_file(Path(selected), Path(destination))
+            return "Moved the file to the folder selected by the user."
+        if name == "create_folder":
+            with self._pause_microphone_for_dialog():
+                parent = filedialog.askdirectory(
+                    parent=self, title="Choose where to create a folder"
+                )
+                if not parent:
+                    return "The user cancelled folder creation."
+                folder_name = simpledialog.askstring(
+                    "Create folder", "Folder name:", parent=self
+                )
+                if not folder_name:
+                    return "The user cancelled folder creation."
+                create_folder(Path(parent), folder_name)
+            return "Created the folder with the name entered by the user."
+        if name == "lock_computer":
+            lock_computer()
+            return "Locked the Windows computer."
+        raise ValueError(f"Unknown Gemini action: {name}")
 
     def _reply_ready(self, text: str) -> None:
         self._request_active = False
@@ -433,11 +748,12 @@ class MayaAI(ctk.CTk):
         self.language_menu.configure(state="normal")
         self.status.set("Ready")
 
-    def _safe_after(self, callback, *args) -> None:
+    def _safe_after(self, callback, *args) -> bool:
         try:
             self.after(0, callback, *args)
+            return True
         except (RuntimeError, TclError):
-            pass
+            return False
 
     def _close(self) -> None:
         self._listen_stop.set()
