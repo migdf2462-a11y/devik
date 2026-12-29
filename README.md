@@ -1,9 +1,10 @@
 # Maya AI
 
 Maya AI is a Windows desktop assistant with a dark CustomTkinter interface,
-Gemini chat, English/Hindi speech input and output, web search, a small
-allowlist of app launchers, volume and display brightness controls, and
-file-picker-based open/delete actions.
+Gemini chat with recent conversation context, English/Hindi speech input and
+output, opt-in continuous listening, web search, Windows Start Menu app
+launching, common Windows folders, volume and display brightness controls, and
+file management.
 
 ## Setup
 
@@ -16,14 +17,18 @@ file-picker-based open/delete actions.
 Microphone recognition uses SpeechRecognition's Google Web Speech recognizer and
 requires an internet connection and a working microphone. Gemini chat and
 Edge TTS also require internet access. Speech input supports Hindi and English;
-the selected language controls both recognition and speech output.
+the selected language controls both recognition and speech output. Continuous
+microphone listening is opt-in and stops with the on-screen button.
 
-Maya does not execute AI-generated commands or arbitrary shell input. System
-actions are limited to the visible app allowlist and fixed-size volume/brightness
-adjustments. Direct voice or text commands include `open notepad`,
-`open calculator`, `volume up`, `brightness down`, and `search web for ...`;
-equivalent basic Hindi commands are supported. Deleting a file requires
-choosing that file and confirming the permanent deletion.
+Voice and typed commands include `open notepad`, `open Chrome`, `open browser`,
+`open Settings`, `open Downloads`, `set volume to 40`, `mute`,
+`set brightness to 60`, `search web for ...`, `open file`, `rename file`,
+`move file`, `create folder`, `delete file`, and `lock computer`. Hindi examples
+include `नोटपैड खोलो`, `क्रोम खोलो`, `डाउनलोड खोलो`, `आवाज़ बढ़ाओ`, and
+`वेब पर खोजो ...`. Installed applications can be opened by exact Windows Start
+Menu shortcut name. Maya does not execute
+AI-generated commands or arbitrary shell input. File actions use native pickers;
+deleting a file always requires confirmation.
 
 ## Build the Windows executable
 

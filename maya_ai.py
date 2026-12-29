@@ -3,24 +3,35 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import TclError, filedialog, messagebox, simpledialog
 
 import customtkinter as ctk
 
 from maya_core import (
+    APP_COMMANDS,
     LocalCommand,
     MayaConfigError,
     adjust_brightness,
     adjust_volume,
+    create_folder,
     delete_file,
+    get_known_folder,
     launch_app,
     load_config,
+    lock_computer,
+    move_file,
     open_file,
+    open_folder,
     parse_local_command,
+    rename_file,
     search_web,
+    set_brightness,
+    set_volume,
+    toggle_mute,
 )
 
 
@@ -42,6 +53,8 @@ class MayaAI(ctk.CTk):
 
         self.client = None
         self.config_error = ""
+        self.conversation: list[dict[str, object]] = []
+        self._request_active = False
         try:
             from google import genai
 
@@ -53,18 +66,24 @@ class MayaAI(ctk.CTk):
 
         self.language = ctk.StringVar(value="English")
         self.speak_replies = ctk.BooleanVar(value=True)
+        self._listen_stop = threading.Event()
+        self._speech_paused = threading.Event()
+        self._speech_lock = threading.Lock()
+        self._listen_thread: threading.Thread | None = None
         self.status = ctk.StringVar(
             value="Ready" if self.client else "Gemini setup needed"
         )
         self._build_layout()
+        self.protocol("WM_DELETE_WINDOW", self._close)
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        sidebar = ctk.CTkFrame(self, width=260, corner_radius=0, fg_color="#10182b")
+        sidebar = ctk.CTkScrollableFrame(
+            self, width=260, corner_radius=0, fg_color="#10182b"
+        )
         sidebar.grid(row=0, column=0, sticky="nsew")
-        sidebar.grid_propagate(False)
         ctk.CTkLabel(
             sidebar, text="MAYA", font=ctk.CTkFont(size=28, weight="bold"),
             text_color="#9aaeff",
@@ -74,9 +93,9 @@ class MayaAI(ctk.CTk):
         ).pack(anchor="w", padx=24, pady=(0, 24))
 
         self._section(sidebar, "OPEN APPS")
-        for app in ("Notepad", "Calculator", "Paint", "File Explorer"):
+        for app in APP_COMMANDS:
             self._button(sidebar, f"Open {app}", lambda value=app: self._run_action(
-                lambda: launch_app(value), f"Opened {app}"
+                lambda: launch_app(value), f"Opened {value.title()}"
             ))
 
         self._section(sidebar, "SYSTEM")
@@ -85,6 +104,7 @@ class MayaAI(ctk.CTk):
         for label, action in (
             ("Volume −", lambda: self._adjust("volume", -10)),
             ("Volume +", lambda: self._adjust("volume", 10)),
+            ("Mute / unmute", self._toggle_mute),
             ("Brightness −", lambda: self._adjust("brightness", -10)),
             ("Brightness +", lambda: self._adjust("brightness", 10)),
         ):
@@ -92,11 +112,26 @@ class MayaAI(ctk.CTk):
                 controls, text=label, height=34, command=action,
                 fg_color="#202b43", hover_color="#2b3a5a",
             ).pack(fill="x", pady=3)
+        self._button(sidebar, "Lock computer", lambda: self._run_action(
+            lock_computer, "Locking computer"
+        ))
 
         self._section(sidebar, "FILES")
         self._button(sidebar, "Open a file…", self._choose_file)
+        for folder in ("Downloads", "Documents", "Desktop"):
+            self._button(
+                sidebar,
+                f"Open {folder}",
+                lambda name=folder.casefold(): self._run_action(
+                    lambda: open_folder(get_known_folder(name)),
+                    f"Opened {folder}",
+                ),
+            )
         self._button(sidebar, "Delete a file…", self._delete_chosen_file,
                      color="#592c3b", hover="#75364b")
+        self._button(sidebar, "Rename a file…", self._rename_chosen_file)
+        self._button(sidebar, "Move a file…", self._move_chosen_file)
+        self._button(sidebar, "Create a folder…", self._create_folder)
 
         self._section(sidebar, "WEB SEARCH")
         self.search_entry = ctk.CTkEntry(
@@ -126,8 +161,9 @@ class MayaAI(ctk.CTk):
         self._message(
             "Maya",
             "Namaste! I can chat in English or Hindi. Use the controls on the left "
-            "to open supported apps, adjust volume or brightness, search the web, "
-            "and manage a selected file.",
+            "or opt in to hands-free listening. Say commands to open supported "
+            "apps/folders, adjust volume or brightness, search the web, and manage "
+            "files. File deletion always asks for confirmation.",
         )
         if self.config_error:
             self._message("Setup", self.config_error)
@@ -135,14 +171,20 @@ class MayaAI(ctk.CTk):
         options = ctk.CTkFrame(main, fg_color="transparent")
         options.grid(row=2, column=0, sticky="ew", pady=(14, 8))
         ctk.CTkLabel(options, text="Voice language").pack(side="left", padx=(2, 8))
-        ctk.CTkOptionMenu(
+        self.language_menu = ctk.CTkOptionMenu(
             options, variable=self.language, values=list(VOICE_BY_LANGUAGE),
             width=130,
-        ).pack(side="left")
+        )
+        self.language_menu.pack(side="left")
         ctk.CTkCheckBox(
             options, text="Speak replies", variable=self.speak_replies,
             checkbox_width=18, checkbox_height=18,
         ).pack(side="right", padx=4)
+        self.listen_button = ctk.CTkButton(
+            options, text="Start hands-free listening", width=190,
+            command=self._toggle_continuous_listening,
+        )
+        self.listen_button.pack(side="right", padx=8)
 
         composer = ctk.CTkFrame(main, fg_color="transparent")
         composer.grid(row=3, column=0, sticky="ew")
@@ -157,10 +199,16 @@ class MayaAI(ctk.CTk):
             composer, text="🎙", width=48, height=48, command=self._listen,
             fg_color="#202b43", hover_color="#2b3a5a",
         ).grid(row=0, column=1, padx=(0, 8))
-        ctk.CTkButton(
+        self.send_button = ctk.CTkButton(
             composer, text="Send", width=86, height=48, command=self._send,
             corner_radius=14,
-        ).grid(row=0, column=2)
+        )
+        self.send_button.grid(row=0, column=2)
+        ctk.CTkButton(
+            main, text="Voice command examples", height=30,
+            fg_color="transparent", hover_color="#17233b",
+            command=self._show_voice_help,
+        ).grid(row=4, column=0, sticky="e", pady=(6, 0))
 
     @staticmethod
     def _section(parent: ctk.CTkFrame, title: str) -> None:
@@ -206,28 +254,57 @@ class MayaAI(ctk.CTk):
         if self.client is None:
             self._message("Maya", self.config_error or "Gemini is not configured.")
             return
+        if self._request_active:
+            self._message("Maya", "Please wait for my current reply.")
+            return
+        self._request_active = True
+        self.conversation.append(
+            {"role": "user", "parts": [{"text": prompt}]}
+        )
+        self.send_button.configure(state="disabled")
         self.status.set("Thinking…")
-        threading.Thread(target=self._generate_reply, args=(prompt,), daemon=True).start()
+        threading.Thread(
+            target=self._generate_reply,
+            args=(self.conversation[-24:].copy(), prompt),
+            daemon=True,
+        ).start()
 
-    def _generate_reply(self, prompt: str) -> None:
+    def _generate_reply(
+        self, history: list[dict[str, object]], prompt: str
+    ) -> None:
         try:
             response = self.client.models.generate_content(
                 model="gemini-2.5-flash",
-                contents=(
-                    "You are Maya, a helpful desktop assistant. Reply naturally in "
-                    "the user's language. Never claim to have performed a computer "
-                    "action; Maya only performs actions through its visible, "
-                    "user-operated controls.\n\n" + prompt
-                ),
+                contents=[
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": (
+                                    "You are Maya, a helpful desktop assistant. "
+                                    "Reply naturally in the user's language. Never "
+                                    "claim to have performed a computer action; "
+                                    "Maya only performs actions through its visible, "
+                                    "user-operated controls."
+                                )
+                            }
+                        ],
+                    },
+                    *history,
+                ],
             )
             text = response.text
             if not text:
                 raise RuntimeError("Gemini returned an empty response.")
-            self.after(0, self._reply_ready, text)
+            self._safe_after(self._reply_ready, text)
         except Exception as exc:
-            self.after(0, self._reply_failed, str(exc))
+            self._safe_after(self._reply_failed, str(exc))
 
     def _reply_ready(self, text: str) -> None:
+        self._request_active = False
+        self.send_button.configure(state="normal")
+        self.conversation.append({"role": "model", "parts": [{"text": text}]})
+        self.conversation = self.conversation[-24:]
         self.status.set("Ready")
         self._say(text)
 
@@ -240,6 +317,10 @@ class MayaAI(ctk.CTk):
             ).start()
 
     def _reply_failed(self, error: str) -> None:
+        self._request_active = False
+        self.send_button.configure(state="normal")
+        if self.conversation and self.conversation[-1]["role"] == "user":
+            self.conversation.pop()
         self.status.set("Ready")
         self._message("Maya", f"Gemini request failed: {error}")
 
@@ -257,11 +338,22 @@ class MayaAI(ctk.CTk):
                 audio_path.unlink(missing_ok=True)
 
         try:
-            asyncio.run(synthesize())
+            with self._speech_lock:
+                self._speech_paused.set()
+                try:
+                    asyncio.run(synthesize())
+                finally:
+                    self._speech_paused.clear()
         except Exception as exc:
-            self.after(0, self.status.set, f"Speech failed: {exc}")
+            self._safe_after(self.status.set, f"Speech failed: {exc}")
 
     def _listen(self) -> None:
+        if self._listen_thread and self._listen_thread.is_alive():
+            self._speech_failed("Hands-free listening is already active.")
+            return
+        if self._speech_paused.is_set():
+            self.status.set("Wait until Maya finishes speaking.")
+            return
         self.status.set("Listening…")
         locale, _voice = VOICE_BY_LANGUAGE[self.language.get()]
         threading.Thread(
@@ -274,11 +366,12 @@ class MayaAI(ctk.CTk):
 
             recognizer = sr.Recognizer()
             with sr.Microphone() as source:
+                recognizer.adjust_for_ambient_noise(source, duration=0.4)
                 audio = recognizer.listen(source, timeout=6, phrase_time_limit=15)
             recognized = recognizer.recognize_google(audio, language=locale)
-            self.after(0, self._speech_ready, recognized)
+            self._safe_after(self._speech_ready, recognized)
         except Exception as exc:
-            self.after(0, self._speech_failed, str(exc))
+            self._safe_after(self._speech_failed, str(exc))
 
     def _speech_ready(self, text: str) -> None:
         self.status.set("Ready")
@@ -289,6 +382,81 @@ class MayaAI(ctk.CTk):
     def _speech_failed(self, error: str) -> None:
         self.status.set("Ready")
         self._message("Maya", f"Speech recognition failed: {error}")
+
+    def _toggle_continuous_listening(self) -> None:
+        if self._listen_thread and self._listen_thread.is_alive():
+            self._listen_stop.set()
+            self.listen_button.configure(text="Start hands-free listening")
+            self.status.set("Stopping microphone…")
+            return
+        self._listen_stop.clear()
+        locale, _voice = VOICE_BY_LANGUAGE[self.language.get()]
+        self.language_menu.configure(state="disabled")
+        self._listen_thread = threading.Thread(
+            target=self._continuous_listen, args=(locale,), daemon=True
+        )
+        self._listen_thread.start()
+        self.listen_button.configure(text="Stop hands-free listening")
+
+    def _continuous_listen(self, locale: str) -> None:
+        try:
+            import speech_recognition as sr
+
+            recognizer = sr.Recognizer()
+            with sr.Microphone() as source:
+                recognizer.adjust_for_ambient_noise(source, duration=0.5)
+                self._safe_after(self.status.set, "Listening continuously…")
+                while not self._listen_stop.is_set():
+                    if self._speech_paused.wait(timeout=0.2):
+                        continue
+                    try:
+                        audio = recognizer.listen(
+                            source, timeout=1, phrase_time_limit=12
+                        )
+                    except sr.WaitTimeoutError:
+                        continue
+                    try:
+                        phrase = recognizer.recognize_google(audio, language=locale)
+                    except sr.UnknownValueError:
+                        continue
+                    except sr.RequestError as exc:
+                        raise RuntimeError(f"Speech service unavailable: {exc}") from exc
+                    self._safe_after(self._speech_ready, phrase)
+        except Exception as exc:
+            if not self._listen_stop.is_set():
+                self._safe_after(self._speech_failed, str(exc))
+        finally:
+            self._safe_after(self._listening_stopped)
+
+    def _listening_stopped(self) -> None:
+        self.listen_button.configure(text="Start hands-free listening")
+        self.language_menu.configure(state="normal")
+        self.status.set("Ready")
+
+    def _safe_after(self, callback, *args) -> None:
+        try:
+            self.after(0, callback, *args)
+        except (RuntimeError, TclError):
+            pass
+
+    def _close(self) -> None:
+        self._listen_stop.set()
+        self.destroy()
+
+    @contextmanager
+    def _pause_microphone_for_dialog(self):
+        should_resume = bool(
+            self._listen_thread
+            and self._listen_thread.is_alive()
+            and not self._listen_stop.is_set()
+        )
+        if should_resume:
+            self._speech_paused.set()
+        try:
+            yield
+        finally:
+            if should_resume and not self._listen_stop.is_set():
+                self._speech_paused.clear()
 
     def _run_action(self, action, success: str) -> bool:
         try:
@@ -321,6 +489,44 @@ class MayaAI(ctk.CTk):
             self._choose_file()
         elif command.action == "delete_file":
             self._delete_chosen_file()
+        elif command.action == "open_folder":
+            if self._run_action(
+                lambda: open_folder(get_known_folder(command.argument)),
+                f"Opened {command.argument}",
+            ):
+                self._say(f"Opened {command.argument}.")
+        elif command.action == "mute":
+            if self._run_action(lambda: set_muted(True), "Audio muted"):
+                self._say("Audio muted.")
+        elif command.action == "unmute":
+            if self._run_action(lambda: set_muted(False), "Audio unmuted"):
+                self._say("Audio unmuted.")
+        elif command.action == "set_volume":
+            level = int(command.argument)
+            if self._run_action(lambda: set_volume(level), f"Volume set to {level}%"):
+                self._say(f"Volume set to {level} percent.")
+        elif command.action == "set_brightness":
+            level = int(command.argument)
+            if self._run_action(
+                lambda: self._set_brightness(level), f"Brightness set to {level}%"
+            ):
+                self._say(f"Brightness set to {level} percent.")
+        elif command.action == "lock":
+            if self._run_action(lock_computer, "Locking computer"):
+                self._say("Locking the computer.")
+        elif command.action == "stop_listening":
+            self._listen_stop.set()
+            self.status.set("Voice listening stopped")
+            self._say("Voice listening stopped.")
+        elif command.action == "rename_file":
+            self._rename_chosen_file()
+        elif command.action == "move_file":
+            self._move_chosen_file()
+        elif command.action == "create_folder":
+            self._create_folder()
+
+    def _set_brightness(self, level: int) -> None:
+        set_brightness(level)
 
     def _adjust(self, control: str, delta: int) -> None:
         adjuster = adjust_volume if control == "volume" else adjust_brightness
@@ -329,27 +535,106 @@ class MayaAI(ctk.CTk):
             f"{control.title()} adjusted",
         )
 
+    def _toggle_mute(self) -> None:
+        try:
+            muted = toggle_mute()
+            self.status.set("Audio muted" if muted else "Audio unmuted")
+        except OSError as exc:
+            messagebox.showerror("Maya AI", str(exc), parent=self)
+
     def _search(self) -> None:
         query = self.search_entry.get()
         self._run_action(lambda: search_web(query), "Search opened in your browser")
 
     def _choose_file(self) -> None:
-        selected = filedialog.askopenfilename(parent=self, title="Choose a file")
-        if selected:
-            self._run_action(lambda: open_file(Path(selected)), "File opened")
+        with self._pause_microphone_for_dialog():
+            selected = filedialog.askopenfilename(parent=self, title="Choose a file")
+            opened = bool(selected) and self._run_action(
+                lambda: open_file(Path(selected)), "File opened"
+            )
+        if opened:
+            self._say("File opened.")
+
+    def _rename_chosen_file(self) -> None:
+        with self._pause_microphone_for_dialog():
+            selected = filedialog.askopenfilename(parent=self, title="Choose a file")
+            if not selected:
+                return
+            path = Path(selected)
+            name = simpledialog.askstring(
+                "Rename file", "New file name:", initialvalue=path.name, parent=self
+            )
+            renamed = bool(name) and self._run_action(
+                lambda: rename_file(path, name), "File renamed"
+            )
+        if renamed:
+            self._say("File renamed.")
+
+    def _move_chosen_file(self) -> None:
+        with self._pause_microphone_for_dialog():
+            selected = filedialog.askopenfilename(parent=self, title="Choose a file")
+            if not selected:
+                return
+            destination = filedialog.askdirectory(
+                parent=self, title="Choose destination folder"
+            )
+            moved = bool(destination) and self._run_action(
+                lambda: move_file(Path(selected), Path(destination)), "File moved"
+            )
+        if moved:
+            self._say("File moved.")
+
+    def _create_folder(self) -> None:
+        with self._pause_microphone_for_dialog():
+            parent = filedialog.askdirectory(
+                parent=self, title="Choose where to create the folder"
+            )
+            if not parent:
+                return
+            name = simpledialog.askstring("Create folder", "Folder name:", parent=self)
+            created = bool(name) and self._run_action(
+                lambda: create_folder(Path(parent), name), "Folder created"
+            )
+        if created:
+            self._say("Folder created.")
 
     def _delete_chosen_file(self) -> None:
-        selected = filedialog.askopenfilename(
-            parent=self, title="Choose one file to delete"
-        )
-        if not selected:
-            return
-        path = Path(selected)
-        if messagebox.askyesno(
-            "Delete file?", f"Permanently delete this file?\n\n{path}",
+        with self._pause_microphone_for_dialog():
+            selected = filedialog.askopenfilename(
+                parent=self, title="Choose one file to delete"
+            )
+            if not selected:
+                return
+            path = Path(selected)
+            confirmed = messagebox.askyesno(
+                "Delete file?", f"Permanently delete this file?\n\n{path}",
+                parent=self,
+            )
+            deleted = confirmed and self._run_action(
+                lambda: delete_file(path), "File deleted"
+            )
+        if deleted:
+            self._say("File deleted.")
+
+    def _show_voice_help(self) -> None:
+        messagebox.showinfo(
+            "Maya voice commands",
+            "English or Hindi; choose the voice language first.\n\n"
+            "Open Notepad / नोटपैड खोलो\n"
+            "Open Calculator / कैलकुलेटर खोलो\n"
+            "Open Chrome / क्रोम खोलो\n"
+            "Open browser / ब्राउज़र खोलो\n"
+            "Open Settings / सेटिंग्स खोलो\n"
+            "Open Downloads / डाउनलोड खोलो\n"
+            "Search web for [words] / वेब पर खोजो [शब्द]\n"
+            "Volume up, mute, set volume to 40 / आवाज़ 40 प्रतिशत\n"
+            "Brightness down, set brightness to 60\n"
+            "Open file, rename file, move file, delete file / फाइल हटाओ\n"
+            "Create folder, lock computer, stop listening / सुनना बंद करो\n\n"
+            "Hands-free listening is opt-in and can be stopped with its button. "
+            "Speech recognition uses the online Google speech service.",
             parent=self,
-        ):
-            self._run_action(lambda: delete_file(path), "File deleted")
+        )
 
 
 if __name__ == "__main__":
